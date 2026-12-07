@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.seed import SEED_ROWS
 
@@ -15,9 +16,15 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self.flow_active = ContextVar("workbench_flow_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+            )
+            # 分县批量交卷等跨聚合工作流状态：按命名空间保存一份 JSON 文档，
+            # 不占用 modules 表的业务模块清单，避免影响既有 18 个模块的概览口径。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS workflow_kv (ns TEXT PRIMARY KEY, data TEXT NOT NULL)"
             )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
@@ -29,6 +36,34 @@ class Store:
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
+
+    def flow_read(self, namespace: str) -> Any:
+        """读取工作流命名空间的 JSON 文档；不存在时返回 None。"""
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT data FROM workflow_kv WHERE ns=?", (namespace,)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @contextmanager
+    def flow_edit(self, namespace: str):
+        """在一个立即写事务内读出工作流文档， yield 可变 dict，退出时整档写回。"""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT data FROM workflow_kv WHERE ns=?", (namespace,)
+            ).fetchone()
+            state = json.loads(row[0]) if row else {}
+            token = self.flow_active.set((namespace, db, state))
+            try:
+                yield state
+                db.execute(
+                    "INSERT INTO workflow_kv(ns, data) VALUES (?, ?) "
+                    "ON CONFLICT(ns) DO UPDATE SET data=excluded.data",
+                    (namespace, json.dumps(state, ensure_ascii=False)),
+                )
+            finally:
+                self.flow_active.reset(token)
 
     @contextmanager
     def edit(self, module):

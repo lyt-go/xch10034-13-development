@@ -7,12 +7,20 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.routers import ROUTERS
+from app.services.data_reporting import ReportingDomainError
 from app.store import store
 
 app = FastAPI(title="重大动物疫病防控系统", version="1.0.0")
+
+
+@app.exception_handler(ReportingDomainError)
+async def reporting_domain_error_handler(request, exc: ReportingDomainError) -> JSONResponse:
+    """交卷领域规则失败统一回 {ok: false, message}，与通用动作接口契约一致。"""
+    return JSONResponse(status_code=200, content={"ok": False, "message": str(exc)})
 
 app.add_middleware(
     CORSMiddleware,
